@@ -209,10 +209,8 @@ out:
 				goto out;
 			}
 
-			[dict setAssociatedAuditToken: xpc_mach_msg_audit_token(header)];
-
-			// The deserializer autoreleases its result. The C pipe API
-			// transfers an owned reference to the caller.
+			// The caller owns the message (+1) and releases it, like on macOS;
+			// handing out the autoreleased object led to a double release.
 			*incomingMessage = [dict retain];
 
 			status = 0;
@@ -253,11 +251,7 @@ out:
 				goto out;
 			}
 
-			// The receiver identifies the sender by this token
-			// (`xpc_dictionary_get_audit_token`), like for a message received
-			// on a connection.
-			[dict setAssociatedAuditToken: xpc_mach_msg_audit_token(header)];
-
+			// The caller owns the message (+1); launchd releases it.
 			*incomingMessage = [dict retain];
 			*replyPort = header->msgh_local_port;
 
@@ -426,22 +420,6 @@ out:
 		}
 
 		this->checkin_port = port;
-
-		if (MACH_PORT_VALID(port) && port == bootstrap_port) {
-			// launchd is not an XPC listener: it receives pipe routines
-			// directly on the bootstrap port (`xpc_pipe_try_receive` on its
-			// port set) and never sees a checkin, so messages go straight to
-			// the port.
-			if (xpc_mach_port_retain_send(port) != KERN_SUCCESS) {
-				[self release];
-				return nil;
-			}
-			this->send_port = port;
-			this->recv_port = MACH_PORT_NULL;
-			this->state = xpc_pipe_state_active;
-			return self;
-		}
-
 		this->send_port = xpc_mach_port_create_send_receive();
 		this->recv_port = xpc_mach_port_create_receive();
 
@@ -606,6 +584,10 @@ retry:
 					goto out;
 				}
 
+				// xpc_pipe_routine returns an owned (+1) reply that callers
+				// (Libinfo, launchd clients) xpc_release. Returning the
+				// autoreleased object freed it early and crashed daemons such
+				// as trustd when dispatch_main popped the main thread's pool.
 				*reply = [dict retain];
 
 				status = 0;
@@ -850,14 +832,9 @@ int xpc_pipe_routine_reply(xpc_object_t xdict) {
 
 XPC_EXPORT
 int xpc_pipe_routine(xpc_pipe_t xpipe, xpc_object_t xdict, xpc_object_t* reply) {
-	// The deserializer autoreleases the reply and the pipe methods retain it for the caller (+1), so the
-	// autoreleased references must be drained here: launchd's loop has no pool of its own, and objc4
-	// would create one that never drains.
-	@autoreleasepool {
-		TO_OBJC_CHECKED(pipe, xpipe, pipe) {
-			TO_OBJC_CHECKED(dictionary, xdict, dict) {
-				return [pipe sendMessage: dict withSynchronousReply: reply flags: 0];
-			}
+	TO_OBJC_CHECKED(pipe, xpipe, pipe) {
+		TO_OBJC_CHECKED(dictionary, xdict, dict) {
+			return [pipe sendMessage: dict withSynchronousReply: reply flags: 0];
 		}
 	}
 
@@ -866,12 +843,7 @@ int xpc_pipe_routine(xpc_pipe_t xpipe, xpc_object_t xdict, xpc_object_t* reply) 
 
 XPC_EXPORT
 int xpc_pipe_try_receive(mach_port_t port, xpc_object_t* out_object, mach_port_t* out_local_port, boolean_t (*demuxer)(mach_msg_header_t* request, mach_msg_header_t* reply), mach_msg_size_t max_mig_reply_size, uint64_t flags) {
-	int r;
-	// See xpc_pipe_routine: the received message is returned owned, everything autoreleased is drained here.
-	@autoreleasepool {
-		r = [XPC_CLASS(pipe) tryReceiveWithPort: port incomingMessage: out_object replyPort: out_local_port maximumMIGReplySize: max_mig_reply_size flags: flags demuxer: demuxer];
-	}
-	return r;
+	return [XPC_CLASS(pipe) tryReceiveWithPort: port incomingMessage: out_object replyPort: out_local_port maximumMIGReplySize: max_mig_reply_size flags: flags demuxer: demuxer];
 };
 
 XPC_EXPORT
@@ -881,10 +853,7 @@ int _xpc_pipe_handle_mig(mach_msg_header_t* request, mach_msg_header_t* reply, b
 
 XPC_EXPORT
 int xpc_pipe_receive(mach_port_t receive_port, xpc_object_t* out_msg, uint64_t flags) {
-	// See xpc_pipe_routine: the received message is returned owned, everything autoreleased is drained here.
-	@autoreleasepool {
-		return [XPC_CLASS(pipe) receiveWithPort: receive_port incomingMessage: out_msg flags: flags];
-	}
+	return [XPC_CLASS(pipe) receiveWithPort: receive_port incomingMessage: out_msg flags: flags];
 };
 
 XPC_EXPORT
@@ -911,12 +880,9 @@ int xpc_pipe_routine_forward(xpc_pipe_t xpipe, xpc_object_t xdict) {
 
 XPC_EXPORT
 int xpc_pipe_routine_with_flags(xpc_pipe_t xpipe, xpc_object_t xdict, xpc_object_t* reply, uint64_t flags) {
-	// See xpc_pipe_routine.
-	@autoreleasepool {
-		TO_OBJC_CHECKED(pipe, xpipe, pipe) {
-			TO_OBJC_CHECKED(dictionary, xdict, dict) {
-				return [pipe sendMessage: dict withSynchronousReply: reply flags: flags];
-			}
+	TO_OBJC_CHECKED(pipe, xpipe, pipe) {
+		TO_OBJC_CHECKED(dictionary, xdict, dict) {
+			return [pipe sendMessage: dict withSynchronousReply: reply flags: flags];
 		}
 	}
 

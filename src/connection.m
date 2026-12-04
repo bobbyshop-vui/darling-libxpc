@@ -28,8 +28,6 @@
 #include <xpc/serialization.h>
 #import <objc/runtime.h>
 #include <Block.h>
-#include <signal.h>
-#include <bootstrap_priv.h>
 
 XPC_CLASS_SYMBOL_DECL(connection);
 
@@ -70,16 +68,15 @@ static void server_peer_array_item_dtor(XPC_CLASS(connection)** serverPeer) {
 	[*serverPeer release];
 };
 
-static dispatch_queue_t connection_copy_reply_queue(dispatch_queue_t queue);
-static dispatch_queue_t connection_copy_target_queue(XPC_CLASS(connection)* self);
-
-static xpc_connection_reply_context_t* xpc_connection_reply_context_create(XPC_CLASS(connection)* connection, xpc_handler_t handler, dispatch_queue_t queue) {
+static xpc_connection_reply_context_t* xpc_connection_reply_context_create(xpc_handler_t handler, dispatch_queue_t queue) {
 	xpc_connection_reply_context_t* context = malloc(sizeof(xpc_connection_reply_context_t));
 
+	if (queue == NULL) {
+		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+	}
+
 	context->handler = Block_copy(handler);
-	context->queue = connection_copy_reply_queue(queue);
-	context->connection = connection;
-	_os_object_retain_internal(connection);
+	context->queue = [queue retain];
 
 	xpc_log_debug(connection, "created reply context %p (with handler %p and queue %p)", context, context->handler, context->queue);
 
@@ -88,11 +85,9 @@ static xpc_connection_reply_context_t* xpc_connection_reply_context_create(XPC_C
 
 static void xpc_connection_reply_context_destroy(xpc_connection_reply_context_t* context) {
 	xpc_log_debug(connection, "destroying reply context %p (with handler %p and queue %p)", context, context->handler, context->queue);
-	XPC_CLASS(connection)* connection = context->connection;
 	Block_release(context->handler);
 	[context->queue release];
 	free(context);
-	_os_object_release_internal(connection);
 };
 
 // returns `true` if there was no error, `false` otherwise
@@ -153,45 +148,13 @@ static bool handle_send_result(dispatch_mach_msg_t message, dispatch_mach_reason
 	return false;
 };
 
-// Swaps the handler slot under the lock; the caller releases the returned old block outside it.
-static xpc_handler_t exchange_event_handler(XPC_CLASS(connection)* self, xpc_handler_t newHandler) {
-	XPC_THIS_DECL(connection);
-	xpc_handler_t old = NULL;
-
-	pthread_mutex_lock(&this->event_handler_lock);
-	old = this->event_handler;
-	this->event_handler = newHandler;
-	pthread_mutex_unlock(&this->event_handler_lock);
-
-	return old;
-};
-
-// Calls the event handler that is current when the event is delivered. The block is retained under the same lock that
-// replacing it takes, so a replacement (from another thread, or from inside the handler itself) cannot free it between
-// being read and being retained, and it outlives its own body: what it captured stays alive until it returns.
-// A replacement made while a handler runs takes effect from the next event; it does not interrupt the running call.
-static void call_event_handler(XPC_CLASS(connection)* self, xpc_object_t event) {
-	XPC_THIS_DECL(connection);
-	xpc_handler_t handler = NULL;
-	bool log_missing = false;
-
-	pthread_mutex_lock(&this->event_handler_lock);
-	handler = Block_copy(this->event_handler);
-	if (!handler && !this->no_handler_logged) {
-		this->no_handler_logged = true;
-		log_missing = true;
+static audit_token_t* get_audit_token(mach_msg_header_t* header) {
+	audit_token_t* token = NULL;
+	mach_msg_trailer_t* trailer = (mach_msg_trailer_t *)((char*)header + round_msg(header->msgh_size));
+	if (trailer->msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0 && trailer->msgh_trailer_size >= sizeof(mach_msg_audit_trailer_t)) {
+		token = &((mach_msg_audit_trailer_t*)trailer)->msgh_audit;
 	}
-	pthread_mutex_unlock(&this->event_handler_lock);
-
-	if (handler) {
-		handler(event);
-		Block_release(handler);
-	} else if (log_missing) {
-		// Deliberately more lenient than macOS: macOS 26.7.3 traps in xpc_connection_resume when the connection has no
-		// event handler (black-box observation, tier 2). Here the event is dropped and the first one is logged, instead of
-		// calling a NULL block. Test: test/handler-lifetime.m (no-handler)
-		xpc_log_fault(connection, "connection %p (service %s) received an event but has no event handler; dropping events", self, this->service_name ? this->service_name : "(anonymous)");
-	}
+	return token;
 };
 
 static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, dispatch_mach_msg_t message, mach_error_t error) {
@@ -217,7 +180,7 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 					return;
 				}
 
-				token = xpc_mach_msg_audit_token(header);
+				token = get_audit_token(header);
 
 				[message retain]; // because the deserializer consumes a reference on the message
 				deserializer = [[[XPC_CLASS(deserializer) alloc] initWithoutHeaderWithMessage: message] autorelease];
@@ -230,19 +193,10 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 					xpc_abort("failed to read peer receive port from checkin message");
 				}
 
-				if (!MACH_PORT_VALID(receivePort) || sendPort == MACH_PORT_NULL) {
+				if (!MACH_PORT_VALID(sendPort) || !MACH_PORT_VALID(receivePort)) {
 					xpc_log(connection, "peer died before their checkin message went through");
 					mach_msg_destroy(header);
 					return;
-				}
-
-				if (sendPort == MACH_PORT_DEAD) {
-					// The peer closed its end after sending (its receive right is gone, so
-					// our send right arrived as a dead name). The messages it sent before
-					// that are still queued on the receive port, so the peer is set up
-					// anyway; it cannot be replied to and is cancelled once those are
-					// delivered.
-					sendPort = MACH_PORT_NULL;
 				}
 
 				serverPeer = [[XPC_CLASS(connection) alloc] initAsServerPeerForServer: self sendPort: sendPort receivePort: receivePort];
@@ -251,7 +205,7 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 				}
 				[self addServerPeer: serverPeer]; // takes ownership of the server peer connection
 
-				call_event_handler(self, serverPeer);
+				this->event_handler(serverPeer);
 			} else {
 				XPC_CLASS(dictionary)* dict = nil;
 				audit_token_t* token = NULL;
@@ -262,7 +216,7 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 					return;
 				}
 
-				token = xpc_mach_msg_audit_token(header);
+				token = get_audit_token(header);
 
 				if (token) {
 					[self setRemoteCredentials: token];
@@ -275,7 +229,7 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 					[dict setAssociatedAuditToken: token];
 				}
 
-				call_event_handler(self, dict);
+				this->event_handler(dict);
 			}
 		} break;
 
@@ -284,32 +238,20 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 			xpc_log_debug(connection, "connection %p: connected (with send port %u and receive port %u)", self, this->send_port, this->recv_port);
 		} break;
 
-		case DISPATCH_MACH_MESSAGE_SENT: {
-			// The kernel consumed the message's rights on a successful send.
-			// Destroying its descriptors here can destroy a transferred receive
-			// right when the peer is in this task, or a reused local port name.
-		} break;
-
 		case DISPATCH_MACH_CANCELED: {
 			// we should only ever receive a single DISPATCH_MACH_CANCELED event
 			xpc_assert(!this->is_cancelled);
 
 			this->is_cancelled = true;
+			[self.parentServer removeServerPeer: self]; // server peers should unregister themselves from their parent servers
 			xpc_log_debug(connection, "connection %p: cancelled", self);
 
-			call_event_handler(self, XPC_ERROR_CONNECTION_INVALID);
+			this->event_handler(XPC_ERROR_CONNECTION_INVALID);
 
 			// we're never going to call the event handler again, so release it;
 			// if they were holding a reference on us, it gets released
-			Block_release(exchange_event_handler(self, NULL));
-
-			// Keep the parent's external reference through the callback, which
-			// may retain the peer to finish handling cancellation asynchronously.
-			[self.parentServer removeServerPeer: self];
-
-			// the channel is finished with our ports; give them up now rather than in -dealloc, which may be much later
-			// if the user keeps their reference. this is what tells the other end that the connection is gone.
-			[self releasePortsAfterCancel];
+			Block_release(this->event_handler);
+			this->event_handler = NULL;
 
 			// we've been cancelled; this is the very last event we'll ever receive, so we can release our internal reference now.
 			// note that this doesn't mean we instantly die; the user might still be holding their reference on us
@@ -368,12 +310,12 @@ static void dispatch_mach_handler(void* context, dispatch_mach_reason_t reason, 
 				dispatch_mach_reconnect(this->mach_ctx, this->send_port, checkinMessage);
 
 				// let the user know that the connection got wonky
-				call_event_handler(self, XPC_ERROR_CONNECTION_INTERRUPTED);
+				this->event_handler(XPC_ERROR_CONNECTION_INTERRUPTED);
 			}
 		} break;
 
 		case DISPATCH_MACH_SIGTERM_RECEIVED: {
-			call_event_handler(self, XPC_ERROR_TERMINATION_IMMINENT);
+			this->event_handler(XPC_ERROR_TERMINATION_IMMINENT);
 		} break;
 
 		default: {
@@ -414,12 +356,9 @@ static dispatch_queue_t dmxh_msg_context_reply_queue(void* msg_context) {
 };
 
 static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t reason, dispatch_mach_msg_t message) {
-	xpc_connection_reply_context_t* context = dispatch_get_context(message);
-	// Not `self_context`: once the last user reference to the connection is
-	// released, libdispatch passes a poisoned value there for the replies that
-	// were still pending.
-	XPC_CLASS(connection)* self = context->connection;
+	XPC_CLASS(connection)* self = self_context;
 	XPC_THIS_DECL(connection);
+	xpc_connection_reply_context_t* context = dispatch_get_context(message);
 	xpc_object_t result = NULL;
 	mach_msg_header_t* header = dispatch_mach_msg_get_msg(message, NULL);
 	mach_port_t localPort = header->msgh_local_port;
@@ -429,7 +368,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 
 	switch (reason) {
 		case DISPATCH_MACH_MESSAGE_RECEIVED: {
-			token = xpc_mach_msg_audit_token(header);
+			token = get_audit_token(header);
 
 			if (token) {
 				[self setRemoteCredentials: token];
@@ -439,7 +378,7 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 				// if the message is only a header, it means that the remote peer disconnected/crashed
 				xpc_log(connection, "connection %p: async reply handler received empty message due to peer disconnect", this);
 				mach_msg_destroy(header);
-				if (this->service_name && !atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
+				if (this->service_name) {
 					result = XPC_ERROR_CONNECTION_INTERRUPTED;
 				} else {
 					result = XPC_ERROR_CONNECTION_INVALID;
@@ -448,24 +387,17 @@ static void dmxh_async_reply_handler(void* self_context, dispatch_mach_reason_t 
 			}
 
 			[message retain]; // because the deserializer consumes a reference on the message
-			XPC_CLASS(dictionary)* reply = [XPC_CLASS(deserializer) process: message];
-			if (!reply) {
+			result = [XPC_CLASS(deserializer) process: message];
+			if (!result) {
 				xpc_abort("failed to deserialize reply");
 			}
-			// QUIRK: a reply reports the connection it arrived on, like a received message does. The documentation covers
-			// only dictionaries received by an event handler and created by xpc_dictionary_create_reply. Evidence:
-			// black-box observation on macOS 26.7.3 (tier 2): in-process anonymous listener and client, the reply given to
-			// a reply handler and the result of xpc_connection_send_message_with_reply_sync both report the client
-			// connection. Test: test/reply-remote-connection.c
-			reply.associatedConnection = self;
-			result = reply;
 			// `header` is no longer valid
 		} break;
 
 		case DISPATCH_MACH_ASYNC_WAITER_DISCONNECTED: {
 			xpc_log(connection, "connection %p: async reply handler was informed that we were cancelled while waiting", this);
 			mach_msg_destroy(header);
-			if (this->service_name && !atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
+			if (this->service_name) {
 				result = XPC_ERROR_CONNECTION_INTERRUPTED;
 			} else {
 				result = XPC_ERROR_CONNECTION_INVALID;
@@ -497,21 +429,6 @@ const struct dispatch_mach_xpc_hooks_s dmxh_hooks = {
 	.dmxh_msg_context_reply_queue = dmxh_msg_context_reply_queue,
 	.dmxh_async_reply_handler = dmxh_async_reply_handler,
 	.dmxh_enable_sigterm_notification = dmxh_enable_sigterm_notification,
-};
-
-// the queue a reply handler runs on: the one given to xpc_connection_send_message_with_reply, or, when that is
-// NULL, the default global queue (not the connection's target queue), like on macOS
-static dispatch_queue_t connection_copy_reply_queue(dispatch_queue_t queue) {
-	return [queue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0) retain];
-};
-
-// the connection's target queue (the default global queue when none was set)
-static dispatch_queue_t connection_copy_target_queue(XPC_CLASS(connection)* self) {
-	XPC_THIS_DECL(connection);
-	pthread_mutex_lock(&this->target_queue_lock);
-	dispatch_queue_t target = this->target_queue ? [this->target_queue retain] : NULL;
-	pthread_mutex_unlock(&this->target_queue_lock);
-	return target ?: [dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0) retain];
 };
 
 OS_OBJECT_NONLAZY_CLASS
@@ -554,7 +471,9 @@ OS_OBJECT_USES_XREF_DISPOSE();
 
 - (void)setEventHandler: (xpc_handler_t)eventHandler
 {
-	Block_release(exchange_event_handler(self, Block_copy(eventHandler)));
+	XPC_THIS_DECL(connection);
+	Block_release(this->event_handler);
+	this->event_handler = Block_copy(eventHandler);
 }
 
 - (xpc_finalizer_t)finalizer
@@ -584,24 +503,15 @@ OS_OBJECT_USES_XREF_DISPOSE();
 - (dispatch_queue_t)targetQueue
 {
 	XPC_THIS_DECL(connection);
-	pthread_mutex_lock(&this->target_queue_lock);
-	dispatch_queue_t q = this->target_queue ? [this->target_queue retain] : NULL;
-	pthread_mutex_unlock(&this->target_queue_lock);
-	return [q autorelease];
+	return NULL;
 }
 
 - (void)setTargetQueue: (dispatch_queue_t)queue
 {
 	XPC_THIS_DECL(connection);
-	dispatch_queue_t retained = queue ? [queue retain] : NULL;
-	pthread_mutex_lock(&this->target_queue_lock);
-	dispatch_queue_t old = this->target_queue;
-	this->target_queue = retained;
 	if (this->mach_ctx) {
-		dispatch_set_target_queue(this->mach_ctx, retained);
+		dispatch_set_target_queue(this->mach_ctx, queue);
 	}
-	pthread_mutex_unlock(&this->target_queue_lock);
-	[old release];
 }
 
 - (XPC_CLASS(connection)*)parentServer
@@ -633,7 +543,7 @@ OS_OBJECT_USES_XREF_DISPOSE();
 
 	self.parentServer = nil;
 
-	if (this->suspension_count > 0 && !atomic_load_explicit(&this->cancel_called, memory_order_acquire)) {
+	if (this->suspension_count > 0) {
 		xpc_abort("last reference to a suspended connection was released");
 	}
 
@@ -647,26 +557,6 @@ OS_OBJECT_USES_XREF_DISPOSE();
 	// (if we didn't already)
 }
 
-// Gives up the rights a client or server-peer connection holds, so that the peer sees the connection
-// go away (no-senders on its receive port, dead name on the port it sends to) as soon as this one is
-// cancelled, not when the last reference is released. Listeners keep their ports: the listener's own
-// port is still asked for when making further endpoints.
-- (void)releasePortsAfterCancel
-{
-	XPC_THIS_DECL(connection);
-
-	if (this->is_listener) {
-		return;
-	}
-
-	xpc_assumes_zero(xpc_mach_port_release_send(this->send_port));
-	xpc_assumes_zero(xpc_mach_port_release_send(this->checkin_port));
-	xpc_assumes_zero(xpc_mach_port_release_receive(this->recv_port));
-	this->send_port = MACH_PORT_NULL;
-	this->checkin_port = MACH_PORT_NULL;
-	this->recv_port = MACH_PORT_NULL;
-}
-
 - (void)dealloc
 {
 	XPC_THIS_DECL(connection);
@@ -676,15 +566,12 @@ OS_OBJECT_USES_XREF_DISPOSE();
 	pthread_rwlock_destroy(&this->activated_lock);
 	pthread_rwlock_destroy(&this->server_peers_lock);
 	pthread_rwlock_destroy(&this->remote_credentials_lock);
-	pthread_mutex_destroy(&this->event_handler_lock);
-	pthread_mutex_destroy(&this->target_queue_lock);
 
 	xpc_assumes_zero(xpc_mach_port_release_send(this->send_port));
 	xpc_assumes_zero(xpc_mach_port_release_send(this->checkin_port));
 	xpc_assumes_zero(xpc_mach_port_release_receive(this->recv_port));
 
 	[this->mach_ctx release];
-	[this->target_queue release];
 
 	// all the server peers should already have been released by DISPATCH_MACH_DISCONNECTED.
 	xpc_genarr_connection_destroy(&this->server_peers);
@@ -709,17 +596,13 @@ OS_OBJECT_USES_XREF_DISPOSE();
 
 	_os_object_retain_internal(self);
 
+	self.targetQueue = targetQueue;
+
 	pthread_rwlock_init(&this->activated_lock, NULL);
 	pthread_rwlock_init(&this->server_peers_lock, NULL);
 	pthread_rwlock_init(&this->remote_credentials_lock, NULL);
-	pthread_mutex_init(&this->event_handler_lock, NULL);
-	pthread_mutex_init(&this->target_queue_lock, NULL);
-
-	self.targetQueue = targetQueue;
 
 	this->suspension_count = 1;
-	this->initial_suspension_consumed = false;
-	atomic_init(&this->cancel_called, false);
 
 	xpc_genarr_connection_init(&this->server_peers, true, server_peer_array_item_dtor);
 
@@ -727,16 +610,6 @@ OS_OBJECT_USES_XREF_DISPOSE();
 	// the default value of 0 can lead to false positives of root access
 	// (this doesn't matter so much for Darling, but we'll do it anyways)
 	memset(&this->remote_credentials, 0xff, sizeof(audit_token_t));
-}
-
-- (instancetype)init
-{
-	if (self = [super init]) {
-		[self initCommon: NULL];
-		// No mach_ctx will deliver DISPATCH_MACH_CANCELED, so drop the channel ref from initCommon:.
-		_os_object_release_internal(self);
-	}
-	return self;
 }
 
 // init helper/common init
@@ -808,28 +681,6 @@ OS_OBJECT_USES_XREF_DISPOSE();
 	return self;
 }
 
-- (instancetype)initAsListenerWithReceivePort: (mach_port_t)port queue: (dispatch_queue_t)queue
-{
-	if (self = [super init]) {
-		XPC_THIS_DECL(connection);
-
-		[self initCommon: queue];
-
-		if (!MACH_PORT_VALID(port) || xpc_mach_port_make_send(port) != KERN_SUCCESS) {
-			xpc_mach_port_release_receive(port);
-			[self release];
-			return nil;
-		}
-
-		this->is_listener = true;
-		this->mach_ctx = dispatch_mach_create_4libxpc("org.darlinghq.libxpc.port-server", queue, self, dispatch_mach_handler);
-
-		this->send_port = port;
-		this->recv_port = port;
-	}
-	return self;
-}
-
 - (instancetype)initAsServerPeerForServer: (XPC_CLASS(connection)*)server sendPort: (mach_port_t)sendPort receivePort: (mach_port_t)receivePort
 {
 	if (self = [super init]) {
@@ -877,18 +728,6 @@ OS_OBJECT_USES_XREF_DISPOSE();
 	dispatch_mach_msg_t checkinMessage = NULL;
 	mach_port_t checkinPort = MACH_PORT_NULL;
 
-	if (!this->mach_ctx) {
-		this->activated = true;
-		return;
-	}
-
-	if (atomic_load_explicit(&this->cancel_called, memory_order_acquire)) {
-		dispatch_mach_connect(this->mach_ctx, MACH_PORT_NULL, MACH_PORT_NULL, NULL);
-		dispatch_mach_cancel(this->mach_ctx);
-		this->activated = true;
-		return;
-	}
-
 	if (this->is_listener && this->service_name) {
 		// named server
 		status = bootstrap_check_in(bootstrap_port, this->service_name, &this->recv_port);
@@ -903,23 +742,16 @@ OS_OBJECT_USES_XREF_DISPOSE();
 		xpc_assert(MACH_PORT_VALID(this->recv_port));
 	} else if (this->service_name) {
 		// client for named server
-		xpc_bundle_services_register_loaded();
-		if (this->has_instance) {
-			// launchd starts a process for each instance of a service that
-			// declares multiple instances, and gives the same one to all
-			// lookups of an instance.
-			status = bootstrap_look_up3(bootstrap_port, this->service_name, &this->checkin_port, 0, this->instance, BOOTSTRAP_SPECIFIC_INSTANCE);
-		} else {
-			status = bootstrap_look_up(bootstrap_port, this->service_name, &this->checkin_port);
-		}
+		status = bootstrap_look_up(bootstrap_port, this->service_name, &this->checkin_port);
 		if (status != KERN_SUCCESS) {
 			xpc_log_error(connection, "failed to lookup service with name \"%s\"", this->service_name);
-			goto invalid_out;
+			this->lookup_failed = true;
+			goto error_out;
 		}
 	} else if (this->is_server_peer) {
 		// server peer
-		// should already have ports set up (the send port is null if the peer
-		// closed its end before we got its checkin)
+		// should already have ports set up
+		xpc_assert(MACH_PORT_VALID(this->send_port));
 		xpc_assert(MACH_PORT_VALID(this->recv_port));
 	} else {
 		// client for anonymous server
@@ -968,22 +800,10 @@ error_out:
 	xpc_mach_port_release_send(this->send_port);
 	xpc_mach_port_release_receive(this->recv_port);
 	this->activated = false;
-	return;
-
-invalid_out:
-	// the named service doesn't exist, so this connection can never be established.
-	// like on macOS, report it as invalid: activate the channel without any ports and cancel it right away.
-	// the DISPATCH_MACH_CANCELED event then delivers XPC_ERROR_CONNECTION_INVALID to the event handler,
-	// and messages sent afterwards fail and have their reply handlers called.
-	atomic_store_explicit(&this->lookup_failed, true, memory_order_release);
-	dispatch_mach_connect(this->mach_ctx, MACH_PORT_NULL, MACH_PORT_NULL, NULL);
-	dispatch_mach_cancel(this->mach_ctx);
-	this->activated = true;
 }
 
-- (BOOL)activateConsumingSuspension: (BOOL)consumeSuspension
+- (BOOL)activate
 {
-	_os_object_retain_internal(self);
 	XPC_THIS_DECL(connection);
 
 	// read the value first
@@ -993,7 +813,6 @@ invalid_out:
 
 	if (activated) {
 		// we've already been activated
-		_os_object_release_internal(self);
 		return NO;
 	}
 
@@ -1003,38 +822,14 @@ invalid_out:
 
 	// make sure we're still not activated
 	// someone else might have tried to acquire the lock for writing at the same time as us
-	BOOL first_attempt = NO;
 	if (!(activated = this->activated)) {
-		first_attempt = !this->initial_suspension_consumed;
-		this->initial_suspension_consumed = true;
-		if (consumeSuspension && first_attempt) {
-			// Consume the initial suspension before activateLocked enables the Mach channel,
-			// so concurrent event delivery or release cannot see it still pending. If the caller
-			// already suspended the connection, suspend the channel before connecting so it stays
-			// suspended until the matching resume.
-			if (![self decrementSuspensionCount]) {
-				if (this->mach_ctx) {
-					dispatch_suspend(this->mach_ctx);
-				}
-			}
-		}
-
 		// ok, now we're the only one activating
 		[self activateLocked];
 	}
 
 	pthread_rwlock_unlock(&this->activated_lock);
-	_os_object_release_internal(self);
 
-	// For resume (consumeSuspension == NO), only skip dispatch_resume on the first activation
-	// attempt that took over the initial suspension; a retry after a failed checkin where
-	// suspend was called in between still needs its balancing dispatch_resume.
-	return !activated && (consumeSuspension || first_attempt);
-}
-
-- (BOOL)activate
-{
-	return [self activateConsumingSuspension: NO];
+	return !activated;
 }
 
 - (BOOL)incrementSuspensionCount
@@ -1061,79 +856,64 @@ invalid_out:
 
 - (void)resume
 {
-	_os_object_retain_internal(self);
 	XPC_THIS_DECL(connection);
 
 	if (![self decrementSuspensionCount]) {
 		// still suspended
-		_os_object_release_internal(self);
 		return;
 	}
 
 	if (![self activate]) {
-		if (this->mach_ctx) {
-			dispatch_resume(this->mach_ctx);
-		}
+		return dispatch_resume(this->mach_ctx);
 	}
-	_os_object_release_internal(self);
 }
 
 - (void)suspend
 {
-	_os_object_retain_internal(self);
 	XPC_THIS_DECL(connection);
 
 	if (![self incrementSuspensionCount]) {
 		// we were already suspended
-		_os_object_release_internal(self);
 		return;
 	}
 
-	if (this->mach_ctx) {
-		dispatch_suspend(this->mach_ctx);
-	}
-	_os_object_release_internal(self);
+	dispatch_suspend(this->mach_ctx);
 }
 
 - (void)cancel
 {
-	_os_object_retain_internal(self);
 	XPC_THIS_DECL(connection);
-	atomic_store_explicit(&this->cancel_called, true, memory_order_release);
-	if (this->mach_ctx) {
-		dispatch_mach_cancel(this->mach_ctx);
-	} else {
-		// Without a mach channel, DISPATCH_MACH_CANCELED will not run to break a handler retain cycle.
-		Block_release(exchange_event_handler(self, NULL));
-	}
-	_os_object_release_internal(self);
+	this->suspension_count = 0;
+	dispatch_mach_cancel(this->mach_ctx);
 }
 
 - (void)enqueueSendBarrier: (dispatch_block_t)barrier
 {
 	XPC_THIS_DECL(connection);
-	if (!this->mach_ctx) {
-		if (barrier) {
-			dispatch_queue_t q = connection_copy_target_queue(self);
-			dispatch_async(q, barrier);
-			[q release];
-		}
-		return;
-	}
 	dispatch_mach_send_barrier(this->mach_ctx, barrier);
+}
+
+// The named service couldn't be looked up (it doesn't exist, e.g. an XPC
+// service Darling doesn't provide). The channel was never connected, so a
+// send would wait forever; macOS fails such sends with
+// XPC_ERROR_CONNECTION_INVALID.
+static bool xpc_connection_has_no_service(struct xpc_connection_s* this, XPC_CLASS(dictionary)* contents)
+{
+	return this->lookup_failed && !MACH_PORT_VALID(contents.outgoingPort) && !MACH_PORT_VALID(this->send_port);
 }
 
 - (void)sendMessage: (XPC_CLASS(dictionary)*)contents
 {
 	@autoreleasepool {
 		XPC_THIS_DECL(connection);
-		if (!this->mach_ctx || atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
-			return;
-		}
 		XPC_CLASS(serializer)* serializer = [XPC_CLASS(serializer) serializer];
 		dispatch_mach_msg_t message = NULL;
 		dispatch_mach_reason_t sendResult = 0;
 		mach_error_t sendError = ERR_SUCCESS;
+
+		if (xpc_connection_has_no_service(this, contents)) {
+			return;
+		}
 
 		if (![serializer writeObject: contents]) {
 			xpc_abort("failed to serialize dictionary");
@@ -1157,24 +937,24 @@ invalid_out:
 {
 	@autoreleasepool {
 		XPC_THIS_DECL(connection);
-		if (!this->mach_ctx || atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
-			if (handler) {
-				dispatch_queue_t q = connection_copy_reply_queue(queue);
-				xpc_handler_t copy = Block_copy(handler);
-				dispatch_async(q, ^{
-					copy(XPC_ERROR_CONNECTION_INVALID);
-					Block_release(copy);
-				});
-				[q release];
-			}
-			return;
-		}
 		XPC_CLASS(serializer)* serializer = [XPC_CLASS(serializer) serializer];
 		xpc_connection_reply_context_t* context = NULL;
 		dispatch_mach_msg_t message = NULL;
 		mach_port_t replyPort = xpc_mach_port_create_receive();
 		dispatch_mach_reason_t sendResult = 0;
 		mach_error_t sendError = ERR_SUCCESS;
+
+		if (xpc_connection_has_no_service(this, contents)) {
+			xpc_mach_port_release_receive(replyPort);
+			if (handler) {
+				xpc_handler_t replyHandler = Block_copy(handler);
+				dispatch_async(queue ? queue : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+					replyHandler(XPC_ERROR_CONNECTION_INVALID);
+					Block_release(replyHandler);
+				});
+			}
+			return;
+		}
 
 		if (!MACH_PORT_VALID(replyPort)) {
 			xpc_abort("failed to allocate reply port");
@@ -1192,7 +972,7 @@ invalid_out:
 			xpc_abort("failed to finalize message");
 		}
 
-		context = xpc_connection_reply_context_create(self, handler, queue);
+		context = xpc_connection_reply_context_create(handler, queue);
 		dispatch_set_context(message, context);
 
 		dispatch_mach_send_with_result_and_async_reply_4libxpc(this->mach_ctx, message, 0, 0, &sendResult, &sendError);
@@ -1210,9 +990,7 @@ invalid_out:
 	XPC_CLASS(dictionary)* result = nil;
 	mach_msg_header_t* header = NULL;
 
-	if (atomic_load_explicit(&this->lookup_failed, memory_order_acquire) || !this->mach_ctx) {
-		// the named service doesn't exist or has no channel, so there is no peer that could ever reply.
-		// fail right away instead of relying on the cancelled channel to wake up the reply wait.
+	if (xpc_connection_has_no_service(this, contents)) {
 		return XPC_ERROR_CONNECTION_INVALID;
 	}
 
@@ -1240,7 +1018,7 @@ invalid_out:
 	}
 
 	if (!reply) {
-		if (this->service_name && !atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
+		if (this->service_name) {
 			return XPC_ERROR_CONNECTION_INTERRUPTED;
 		} else {
 			return XPC_ERROR_CONNECTION_INVALID;
@@ -1252,7 +1030,7 @@ invalid_out:
 	if (header->msgh_size == sizeof(mach_msg_header_t)) {
 		// if the message is only a header, it means that the remote peer disconnected/crashed
 		mach_msg_destroy(header);
-		if (this->service_name && !atomic_load_explicit(&this->lookup_failed, memory_order_acquire)) {
+		if (this->service_name) {
 			return XPC_ERROR_CONNECTION_INTERRUPTED;
 		} else {
 			return XPC_ERROR_CONNECTION_INVALID;
@@ -1263,8 +1041,6 @@ invalid_out:
 		// give it its own autoreleasepool to reduce memory usage
 		// (to ensure that the serializer from before is released)
 		result = [[XPC_CLASS(deserializer) process: reply] retain];
-		// QUIRK: see dmxh_async_reply_handler
-		result.associatedConnection = self;
 	}
 
 	return result;
@@ -1477,7 +1253,9 @@ void xpc_connection_set_privileged(xpc_connection_t xconn) {
 XPC_EXPORT
 void xpc_connection_activate(xpc_connection_t xconn) {
 	TO_OBJC_CHECKED(connection, xconn, conn) {
-		[conn activateConsumingSuspension: YES];
+		if ([conn activate]) {
+			[conn decrementSuspensionCount];
+		}
 	}
 };
 
@@ -1486,24 +1264,9 @@ void xpc_connection_set_target_uid(xpc_connection_t xconn, uid_t uid) {
 	xpc_stub();
 };
 
-// Selects the instance of a service that declares _MultipleInstances, by UUID.
-// Connections with the same UUID reach the same process, as on macOS 26.7.3
-// (test framework-xpc-instances.c).
-static void xpc_connection_select_instance(xpc_connection_t xconn, const uint8_t* uuid) {
-	TO_OBJC_CHECKED(connection, xconn, conn) {
-		struct xpc_connection_s* this = (struct xpc_connection_s*)conn;
-		if (uuid == NULL) {
-			this->has_instance = false;
-			return;
-		}
-		uuid_copy(this->instance, uuid);
-		this->has_instance = true;
-	}
-}
-
 XPC_EXPORT
 void xpc_connection_set_instance(xpc_connection_t xconn, uuid_t uuid) {
-	xpc_connection_select_instance(xconn, uuid);
+	xpc_stub();
 };
 
 XPC_EXPORT
@@ -1560,14 +1323,7 @@ uint8_t xpc_connection_get_bs_type(xpc_connection_t xconn) {
 
 XPC_EXPORT
 void xpc_connection_get_instance(xpc_connection_t xconn, uint8_t* out_uuid) {
-	TO_OBJC_CHECKED(connection, xconn, conn) {
-		struct xpc_connection_s* this = (struct xpc_connection_s*)conn;
-		if (this->has_instance) {
-			uuid_copy(out_uuid, this->instance);
-		} else {
-			uuid_clear(out_uuid);
-		}
-	}
+	xpc_stub();
 };
 
 XPC_EXPORT
@@ -1575,15 +1331,9 @@ bool xpc_connection_is_extension(xpc_connection_t xconn) {
 	return false;
 };
 
-// Sends a signal to the process at the other end of the connection
-// (test framework-xpc-instances.c). Its process ID is known once a message
-// from it has arrived; before that there is nobody to signal.
 XPC_EXPORT
 void xpc_connection_kill(xpc_connection_t xconn, int signal) {
-	pid_t pid = xpc_connection_get_pid(xconn);
-	if (pid > 0) {
-		kill(pid, signal);
-	}
+	xpc_stub();
 };
 
 XPC_EXPORT
@@ -1614,14 +1364,8 @@ void xpc_connection_set_non_launching(xpc_connection_t xconn, bool non_launching
 };
 
 XPC_EXPORT
-void __xpc_connection_set_logging(xpc_connection_t xconn, bool enabled) {
-	(void)xconn;
-	(void)enabled;
-};
-
-XPC_EXPORT
 void xpc_connection_set_oneshot_instance(xpc_connection_t xconn, const uint8_t* uuid) {
-	xpc_connection_select_instance(xconn, uuid);
+	xpc_stub();
 };
 
 XPC_EXPORT

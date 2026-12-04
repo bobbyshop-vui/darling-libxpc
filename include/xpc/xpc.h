@@ -125,7 +125,6 @@ xpc_object_t xpc_bool_create(bool value);
 xpc_object_t xpc_data_create(const void *bytes, size_t length);
 xpc_object_t xpc_date_create(int64_t interval);
 xpc_object_t xpc_dictionary_create(const char *const _Nonnull *keys, xpc_object_t _Nullable const *values, size_t count);
-xpc_object_t xpc_dictionary_create_empty(void);
 xpc_object_t xpc_double_create(double value);
 xpc_object_t xpc_fd_create(int fd);
 xpc_object_t xpc_int64_create(int64_t value);
@@ -204,15 +203,6 @@ void xpc_release(xpc_object_t object);
 xpc_object_t xpc_retain(xpc_object_t object);
 void xpc_transaction_begin(void);
 void xpc_transaction_end(void);
-
-// The name of the launchd.plist LaunchEvents entry that an event delivered
-// to an event stream handler was set up for.
-extern const char* const _xpc_event_key_name;
-#define XPC_EVENT_KEY_NAME _xpc_event_key_name
-
-#if __BLOCKS__
-void xpc_set_event_stream_handler(const char* stream, dispatch_queue_t targetq, xpc_handler_t handler);
-#endif
 
 __END_DECLS
 

@@ -34,7 +34,6 @@
 #import <xpc/generic_array.h>
 
 #include <stdatomic.h>
-#include <uuid/uuid.h>
 
 XPC_IGNORE_DUPLICATE_PROTOCOL_PUSH;
 XPC_CLASS_DECL(connection);
@@ -47,9 +46,6 @@ XPC_IGNORE_DUPLICATE_PROTOCOL_POP;
 typedef struct xpc_connection_reply_context_s {
 	xpc_handler_t handler;
 	dispatch_queue_t queue;
-	// An internal reference, so the connection outlives its pending replies:
-	// libdispatch can deliver them after the last user reference is gone.
-	XPC_CLASS(connection)* connection;
 } xpc_connection_reply_context_t;
 
 XPC_GENARR_DECL(connection, XPC_CLASS(connection)*, /* non-static */);
@@ -79,38 +75,24 @@ struct xpc_connection_s {
 	//
 	pthread_rwlock_t activated_lock;
 	bool activated;
-	bool initial_suspension_consumed;
 	pthread_rwlock_t server_peers_lock;
 	xpc_genarr_connection_t server_peers;
 	pthread_rwlock_t remote_credentials_lock;
 
 	audit_token_t remote_credentials;
 
-	// serialises replacing the event handler with reading (and retaining) it for a call
-	pthread_mutex_t event_handler_lock;
-	// serialises target_queue updates and retains
-	pthread_mutex_t target_queue_lock;
-	// the "no event handler" fault is logged once per connection
-	bool no_handler_logged;
-
 	//
 	// mutable and lock-free
 	//
 	dispatch_mach_t mach_ctx;
-	dispatch_queue_t target_queue;
 	void* user_context;
-	xpc_handler_t event_handler; // see event_handler_lock
+	xpc_handler_t event_handler;
 	xpc_finalizer_t finalizer;
 	atomic_intmax_t suspension_count;
-	atomic_bool cancel_called;
 	bool is_cancelled;
-	// set when the named service couldn't be looked up; the connection is invalid, not interrupted
-	atomic_bool lookup_failed;
-	// the instance of a multiple-instance service this client connects to
-	// (xpc_connection_set_instance and xpc_connection_set_oneshot_instance);
-	// set before the connection is activated
-	bool has_instance;
-	uuid_t instance;
+	// set when activation couldn't look up the named service; sends then fail
+	// with XPC_ERROR_CONNECTION_INVALID instead of waiting forever
+	bool lookup_failed;
 
 	//
 	// other
@@ -137,9 +119,6 @@ struct xpc_connection_s {
 - (instancetype)initAsServerForService: (const char*)serviceName queue: (dispatch_queue_t)queue;
 - (instancetype)initWithEndpoint: (XPC_CLASS(endpoint)*)endpoint;
 - (instancetype)initAsAnonymousServerWithQueue: (dispatch_queue_t)queue;
-// NOTE: this initializer takes ownership of the receive right passed in.
-// The listener accepts checkins on that port, like an anonymous server.
-- (instancetype)initAsListenerWithReceivePort: (mach_port_t)port queue: (dispatch_queue_t)queue;
 // NOTE: this initializer will take ownership of the ports references passed in
 // (i.e. the caller loses a reference on both the send port and the receive port)
 - (instancetype)initAsServerPeerForServer: (XPC_CLASS(connection)*)server sendPort: (mach_port_t)sendPort receivePort: (mach_port_t)receivePort;
@@ -147,7 +126,6 @@ struct xpc_connection_s {
 - (void)resume;
 - (void)suspend;
 - (void)cancel;
-- (void)releasePortsAfterCancel;
 
 /**
  * Takes ownership of the given server peer connection.
@@ -179,7 +157,6 @@ struct xpc_connection_s {
  * @returns `YES` if the connection was activated as a result of this call, `NO` otherwise.
  */
 - (BOOL)activate;
-- (BOOL)activateConsumingSuspension: (BOOL)consumeSuspension;
 
 - (void)enqueueSendBarrier: (dispatch_block_t)barrier;
 

@@ -18,22 +18,16 @@
  */
 
 #import <xpc/xpc.h>
-#include <xpc/objc1.h>
 
 void xpc_stub_init(void);
 
 extern void bootstrap_init(void); // in liblaunch
-extern void xpc_bundle_services_init(void); // in bundle.m
 
 XPC_EXPORT
 void _libxpc_initializer(void)
 {
-#if XPC_OBJC1
-	xpc_objc1_fix_global_objects();
-#endif
 	xpc_stub_init();
 	bootstrap_init();
-	xpc_bundle_services_init();
 }
 
 XPC_EXPORT

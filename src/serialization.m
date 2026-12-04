@@ -26,8 +26,7 @@
 // if the number of ports of the same type exceeds this number, they are all stuffed into an OOL descriptor.
 #define OOL_PORT_THRESHOLD 1
 
-// the type symbols (XPC_TYPE_*), indexed by serialized type
-static const void* const xpc_classes[] = {
+static Class xpc_classes[] = {
 	XPC_TYPE_NULL,
 	XPC_TYPE_BOOL,
 	XPC_TYPE_INT64,
@@ -61,14 +60,13 @@ Class type_to_class(uint32_t type) {
 	if ((type & 0xfff) != 0 || type < XPC_SERIAL_TYPE_MIN || type > XPC_SERIAL_TYPE_MAX) {
 		return nil;
 	}
-	return XPC_CLASS_FOR_TYPE(xpc_classes[(type / 0x1000) - 1]);
+	return xpc_classes[(type / 0x1000) - 1];
 };
 
 XPC_INLINE
 uint32_t class_to_type(Class class) {
-	const void* type = XPC_TYPE_FOR_CLASS(class);
-	for (size_t i = 0; i < (sizeof(xpc_classes) / sizeof(*xpc_classes)); ++i) {
-		if (xpc_classes[i] == type) {
+	for (size_t i = 0; i < (sizeof(xpc_classes) / sizeof(Class)); ++i) {
+		if (xpc_classes[i] == class) {
 			return (i + 1) * 0x1000;
 		}
 	}
@@ -246,13 +244,9 @@ XPC_CLASS_HEADER(serializer);
 
 			// it might be wasteful to be allocating whole pages just for a few mach_port_t's,
 			// but it's the best way to ensure the array survives until the kernel receives it (and the kernel will take care of deallocating it)
-			// (the allocation goes through a mach_vm_address_t: the descriptor's address field is only pointer-sized,
-			// and a 64-bit store through it would overwrite the fields that follow it in 32-bit processes)
-			mach_vm_address_t ool_ports_address = 0;
-			if (mach_vm_allocate(mach_task_self(), &ool_ports_address, sizeof(mach_port_t) * port_array->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+			if (mach_vm_allocate(mach_task_self(), (mach_vm_address_t*)&ool_ports_desc->address, sizeof(mach_port_t) * port_array->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
 				xpc_abort("failed to allocate memory for OOL port array");
 			}
-			ool_ports_desc->address = (void*)(uintptr_t)ool_ports_address;
 
 			memcpy(ool_ports_desc->address, port_array->array, sizeof(mach_port_t) * port_array->length);
 		} else if (port_array->length > 0) {
